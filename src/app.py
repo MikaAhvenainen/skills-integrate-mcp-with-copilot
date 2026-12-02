@@ -5,11 +5,32 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
+import base64
+import hashlib
+import hmac
+import json
+import secrets
+import time
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from pydantic import BaseModel
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
 import os
 from pathlib import Path
+
+SESSION_COOKIE_NAME = "teacher_session"
+CSRF_COOKIE_NAME = "teacher_csrf"
+SESSION_DURATION_SECONDS = 8 * 60 * 60
+PASSWORD_HASH_ITERATIONS = 310_000
+CONFIGURED_SESSION_SECRET = os.getenv("SESSION_SECRET")
+SESSION_SECRET = (
+    CONFIGURED_SESSION_SECRET.encode()
+    if CONFIGURED_SESSION_SECRET
+    else secrets.token_bytes(32)
+)
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "").lower() in {"1", "true", "yes"}
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
@@ -78,9 +99,161 @@ activities = {
 }
 
 
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+def _teacher_config() -> tuple[str, str] | None:
+    username = os.getenv("TEACHER_USERNAME")
+    password_hash = os.getenv("TEACHER_PASSWORD_HASH")
+    if not username or not password_hash:
+        return None
+    return username, password_hash
+
+
+def _verify_password(password: str, password_hash: str) -> bool:
+    algorithm, salt_hex, digest_hex = password_hash.split("$")
+    if algorithm != "pbkdf2_sha256":
+        raise ValueError("Unsupported teacher password hash")
+
+    salt = bytes.fromhex(salt_hex)
+    expected_digest = bytes.fromhex(digest_hex)
+    if len(salt) < 16 or len(expected_digest) != 32:
+        raise ValueError("Invalid teacher password hash")
+
+    actual_digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode(),
+        salt,
+        PASSWORD_HASH_ITERATIONS,
+        dklen=32,
+    )
+    return hmac.compare_digest(actual_digest, expected_digest)
+
+
+def _encode_session(username: str) -> str:
+    payload = json.dumps({
+        "sub": username,
+        "exp": int(time.time()) + SESSION_DURATION_SECONDS,
+    }).encode()
+    encoded_payload = base64.urlsafe_b64encode(payload).rstrip(b"=").decode()
+    signature = hmac.new(
+        SESSION_SECRET, encoded_payload.encode(), hashlib.sha256
+    ).digest()
+    encoded_signature = base64.urlsafe_b64encode(signature).rstrip(b"=").decode()
+    return f"{encoded_payload}.{encoded_signature}"
+
+
+def _session_username(token: str | None) -> str | None:
+    config = _teacher_config()
+    if not token or not config:
+        return None
+
+    try:
+        encoded_payload, encoded_signature = token.split(".", 1)
+        expected_signature = hmac.new(
+            SESSION_SECRET, encoded_payload.encode(), hashlib.sha256
+        ).digest()
+        signature = base64.urlsafe_b64decode(
+            encoded_signature + "=" * (-len(encoded_signature) % 4)
+        )
+        if not hmac.compare_digest(signature, expected_signature):
+            return None
+
+        payload = base64.urlsafe_b64decode(
+            encoded_payload + "=" * (-len(encoded_payload) % 4)
+        )
+        session = json.loads(payload)
+        username = session["sub"]
+        if session["exp"] <= time.time():
+            return None
+        if not hmac.compare_digest(username.encode(), config[0].encode()):
+            return None
+        return username
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def require_teacher(
+    request: Request,
+    x_csrf_token: Annotated[str | None, Header()] = None,
+) -> str:
+    username = _session_username(request.cookies.get(SESSION_COOKIE_NAME))
+    if username is None:
+        raise HTTPException(status_code=401, detail="Teacher login required")
+
+    csrf_cookie = request.cookies.get(CSRF_COOKIE_NAME, "")
+    if not csrf_cookie or not x_csrf_token or not hmac.compare_digest(
+        csrf_cookie, x_csrf_token
+    ):
+        raise HTTPException(status_code=403, detail="Invalid CSRF token")
+    return username
+
+
 @app.get("/")
 def root():
     return RedirectResponse(url="/static/index.html")
+
+
+@app.get("/auth/status")
+def auth_status(request: Request):
+    return {"is_teacher": _session_username(
+        request.cookies.get(SESSION_COOKIE_NAME)
+    ) is not None}
+
+
+@app.post("/auth/login")
+def login(credentials: LoginRequest, response: Response):
+    config = _teacher_config()
+    if config is None:
+        raise HTTPException(
+            status_code=503, detail="Teacher login is not configured"
+        )
+    if CONFIGURED_SESSION_SECRET and len(SESSION_SECRET) < 32:
+        raise HTTPException(
+            status_code=503, detail="SESSION_SECRET must be at least 32 characters"
+        )
+
+    try:
+        username_matches = hmac.compare_digest(
+            credentials.username.encode(), config[0].encode()
+        )
+        password_matches = _verify_password(credentials.password, config[1])
+    except (ValueError, TypeError):
+        raise HTTPException(
+            status_code=503, detail="Teacher authentication is misconfigured"
+        ) from None
+
+    if not (username_matches and password_matches):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    response.set_cookie(
+        SESSION_COOKIE_NAME,
+        _encode_session(config[0]),
+        max_age=SESSION_DURATION_SECONDS,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="strict",
+        path="/",
+    )
+    response.set_cookie(
+        CSRF_COOKIE_NAME,
+        secrets.token_urlsafe(32),
+        max_age=SESSION_DURATION_SECONDS,
+        httponly=False,
+        secure=COOKIE_SECURE,
+        samesite="strict",
+        path="/",
+    )
+    return {"message": "Logged in as teacher"}
+
+
+@app.post("/auth/logout", dependencies=[Depends(require_teacher)])
+def logout(response: Response):
+    response.delete_cookie(SESSION_COOKIE_NAME, path="/", samesite="strict")
+    response.delete_cookie(CSRF_COOKIE_NAME, path="/", samesite="strict")
+    return {"message": "Logged out"}
 
 
 @app.get("/activities")
@@ -88,7 +261,10 @@ def get_activities():
     return activities
 
 
-@app.post("/activities/{activity_name}/signup")
+@app.post(
+    "/activities/{activity_name}/signup",
+    dependencies=[Depends(require_teacher)],
+)
 def signup_for_activity(activity_name: str, email: str):
     """Sign up a student for an activity"""
     # Validate activity exists
@@ -110,7 +286,10 @@ def signup_for_activity(activity_name: str, email: str):
     return {"message": f"Signed up {email} for {activity_name}"}
 
 
-@app.delete("/activities/{activity_name}/unregister")
+@app.delete(
+    "/activities/{activity_name}/unregister",
+    dependencies=[Depends(require_teacher)],
+)
 def unregister_from_activity(activity_name: str, email: str):
     """Unregister a student from an activity"""
     # Validate activity exists
